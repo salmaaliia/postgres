@@ -81,6 +81,17 @@ my %setup = (
 		DELETE FROM merge_test WHERE id % 20 NOT IN (0, 1);
 		VACUUM merge_test;
 	},
+	# leaf pages 40% full, so a merge group holds many rows
+	mod5_20k => q{
+		DROP TABLE IF EXISTS merge_test CASCADE;
+		CREATE TABLE merge_test (id int);
+		ALTER TABLE merge_test SET (autovacuum_enabled = false);
+		ALTER TABLE merge_test SET (parallel_workers = 2);
+		INSERT INTO merge_test SELECT generate_series(1, 20000);
+		CREATE INDEX merge_test_idx ON merge_test(id);
+		DELETE FROM merge_test WHERE id % 5 IN (0, 1, 2);
+		VACUUM merge_test;
+	},
 );
 
 my $parallel_prefix = q{
@@ -222,9 +233,10 @@ sub run_concurrent_scan
 	my $desc       = $p{desc} // 0;
 	my $merge_args = $p{merge_args} // '10.0, 90.0, 10';
 	my $post_sql   = $p{post_sql} // '';
+	my $columns    = $p{columns} // 'id';
 	my $dir        = $desc ? 'DESC' : 'ASC';
 	my $scan_query =
-	  "SELECT id FROM merge_test WHERE $where ORDER BY id $dir;";
+	  "SELECT $columns FROM merge_test WHERE $where ORDER BY id $dir;";
 
 	# The plan must be what the test intends to exercise.
 	my $plan = $node->safe_psql('postgres',
@@ -311,7 +323,7 @@ sub run_concurrent_scan
 	is($h->result(0), 0, "$name: scan exited cleanly") or diag($stderr);
 	workers_ran($launched, $name) if $parallel;
 
-	my @got = grep { /^-?\d+$/ } split(/\n/, $stdout);
+	my @got = map { /^(-?\d+)/ ? $1 : () } split(/\n/, $stdout);
 	is(scalar(@got), scalar(@$expected), "$name: row count matches heap");
 	is_deeply(\@got, $expected,
 		"$name: scan returned exactly the heap rows, in order (no loss, no duplicates)"
@@ -493,6 +505,36 @@ for my $layout (qw(sparse_10k holes_5k))
 		};
 	}
 }
+
+# Also: parallel backward scans that walk the merge group to recover L's
+# tuples.  The participant walking the group does not hold the shared scan.
+# With wide rows its tuple queue fills during the walk, and the other
+# participants must still be able to go on.  With an IN list, the next array
+# key may be inside the group, where the walking participant cannot start a
+# new primitive scan.
+my $timeout_prefix =
+  "SET statement_timeout = '${PostgreSQL::Test::Utils::timeout_default}s';";
+push @cases, {
+	test_name  => 'Parallel backward scan, wide rows: wait -> merge',
+	layout     => 'mod5_20k',
+	prefix     => $parallel_prefix . $timeout_prefix,
+	parallel   => 1,
+	columns    => 'id, repeat(md5(id::text), 45)',
+	where      => 'id <= {R_MAX}',
+	desc       => 1,
+	merge_args => '45.0, 90.0, 1',
+};
+push @cases, {
+	test_name  => 'Parallel backward scan, IN list: wait -> merge -> split',
+	layout     => 'mod5_20k',
+	prefix     => $parallel_prefix . 'SET cpu_tuple_cost = 1;' . $timeout_prefix,
+	parallel   => 1,
+	columns    => 'id, repeat(md5(id::text), 45)',
+	where      => "id = ANY(array(SELECT generate_series(733, 1098)) || '{718,403,299,99}'::int[])",
+	desc       => 1,
+	merge_args => '45.0, 90.0, 1',
+	post_sql   => 'INSERT INTO merge_test SELECT i FROM generate_series(368, 1098) i, generate_series(1, 4) c WHERE i % 5 IN (0, 1, 2);',
+};
 
 for my $c (@cases)
 {
