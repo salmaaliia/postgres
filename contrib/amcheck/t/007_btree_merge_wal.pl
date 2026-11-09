@@ -87,9 +87,19 @@ sub merge_and_stress
 sub waldump_range
 {
 	my ($node, $start_lsn, $end_lsn) = @_;
-	my $waldir = $node->data_dir . '/pg_wal';
+	my ($stdout, $stderr);
 
-	return qx{pg_waldump -p $waldir -s $start_lsn -e $end_lsn 2>/dev/null};
+	my $result = IPC::Run::run [
+		'pg_waldump',
+		'--path' => $node->data_dir . '/pg_wal',
+		'--start' => $start_lsn,
+		'--end' => $end_lsn,
+	  ],
+	  '>' => \$stdout,
+	  '2>' => \$stderr;
+	die "pg_waldump failed: $stderr" unless $result;
+
+	return $stdout;
 }
 
 #
