@@ -621,9 +621,9 @@ L's tuples were already returned.  The shared scan state therefore holds
 one more block number: a tombstone whose L tuples are already taken care
 of.  A process sets it when it steps over a tombstone in a forward scan,
 when it reads past the boundary, when it reads a merged page in a backward
-scan, and when it descends straight into a merge group.  A process that
-reaches a merged page in a forward scan, or a tombstone in a backward scan,
-checks this field instead of its own state.
+scan outside of recovery, and when it descends straight into a merge
+group.  A process that reaches a merged page in a forward scan, or a
+tombstone in a backward scan, checks this field instead of its own state.
 
 A forward scan needs nothing more.  Its processes take the pages of a
 group from the shared scan one at a time, as usual, and each one can apply
@@ -636,10 +636,15 @@ either before the merge or as a tombstone, never both.
 A backward scan that must recover L's tuples is different, since it has to
 go back to pages right of the tombstone, which the shared scan has already
 handed out.  So it reads the pages of the group itself, without taking
-them from the shared scan.  It seized the shared scan to read the
-tombstone, and keeps it seized while it reads the group; it releases it
-only when it comes back to the tombstone, with the tombstone's left sibling
-as the next page.  The other processes wait until then.
+them from the shared scan.  When it reaches the tombstone, it releases the
+shared scan with the tombstone's left sibling as the next page, so the
+other processes go on while it walks the group.  It does not set the
+shared tombstone field during the walk, since the other processes may need
+it for a group further left.  It does not release the shared scan again
+when it comes back to the tombstone.  It cannot start a new primitive scan
+during the walk, since it doesn't hold the shared scan.  If an array key
+asks for one, it reads the rest of the group instead, and the array keys
+advance on the next page.
 
 Mark and restore copies so->currPos to so->markPos and back, and the merge
 state is part of it.  The boundary key is not, so when a mark is taken

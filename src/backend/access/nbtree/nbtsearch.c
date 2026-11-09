@@ -1926,6 +1926,7 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 	{
 		Page		page;
 		BTPageOpaque opaque;
+		bool		found;
 
 		needMergeRecoverWalk = false;
 
@@ -1985,6 +1986,20 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 		if (likely(!P_IGNORE(opaque) && !P_ISMERGEDAWAY(opaque) && !P_ISMERGED(opaque)))
 		{
 			/*
+			 * A parallel backward scan in recovery walks the merge group
+			 * without holding the shared scan.  It must only see pages of the
+			 * group until it is back at the tombstone.
+			 */
+			if (scan->parallel_scan != NULL &&
+				ScanDirectionIsBackward(dir) &&
+				so->currPos.needMergeRecovery)
+				ereport(ERROR,
+						(errcode(ERRCODE_INDEX_CORRUPTED),
+						 errmsg_internal("merge group of tombstone block %u is broken at block %u in index \"%s\"",
+										 so->currPos.mergedAwayBlkno, blkno,
+										 RelationGetRelationName(rel))));
+
+			/*
 			 * We landed on a normal page. If we were in a merge group, we
 			 * have now exited it. Clear the merge recovery flags so we are
 			 * ready for the next merge group.  Keep the boundary key, as a
@@ -2017,7 +2032,10 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 				blkno = opaque->btpo_next;
 			else
 				blkno = opaque->btpo_prev;
-			if (scan->parallel_scan != NULL)
+
+			/* A parallel backward scan walking a merge group doesn't hold the shared scan */
+			if (scan->parallel_scan != NULL &&
+				!(ScanDirectionIsBackward(dir) && so->currPos.needMergeRecovery))
 				_bt_parallel_release(scan, blkno, lastcurrblkno);
 		}
 		else if (P_ISMERGEDAWAY(opaque))
@@ -2051,6 +2069,8 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 				 */
 				if (MRead || so->currPos.needMergeRecovery)
 				{
+					bool		wasRecovering = so->currPos.needMergeRecovery;
+
 					/*
 					 * We either already read the merged page or we just
 					 * finished walking backward through the recovery group.
@@ -2067,7 +2087,11 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 					so->currPos.needMergeRecovery = false;
 					so->currPos.mergedAwayBlkno = InvalidBlockNumber;
 
-					if (scan->parallel_scan != NULL)
+					/*
+ 					 * A parallel scan released the shared scan when it entered
+ 					 * the group, so don't release it again.
+ 					 */
+					if (!wasRecovering && scan->parallel_scan != NULL)
 						_bt_parallel_release(scan, blkno, lastcurrblkno);
 				}
 				else
@@ -2079,8 +2103,13 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 					_bt_load_boundary_from_ma(scan, so->currPos.buf);
 					so->currPos.mergedAwayBlkno = blkno;
 
+					/*
+ 					 * Release the shared scan, with the tombstone's left sibling
+ 					 * as the next page, so other processes can go on while this
+ 					 * one walks the group on its own.
+ 					 */
 					if (scan->parallel_scan != NULL)
-						_bt_parallel_set_skip_ma(scan, blkno);
+						_bt_parallel_release(scan, opaque->btpo_prev, blkno);
 
 					/*
 					 * Trigger the rightward walk at the end of the loop to
@@ -2150,12 +2179,34 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 			else
 			{
 				so->currPos.mergedAwayBlkno = BTMergedPageGetMABlkno(page);
-				_bt_parallel_set_skip_ma(scan, so->currPos.mergedAwayBlkno);
 
+				/*
+ 				 * Don't set the shared note during the walk.  Other processes
+ 				 * are already left of this group and may need the note for
+ 				 * another group.
+ 				 */
 				if (!so->currPos.needMergeRecovery)
+				{
 					so->currPos.skipMergeRecovery = true;
+					_bt_parallel_set_skip_ma(scan, so->currPos.mergedAwayBlkno);
+				}
 
-				if (_bt_readpage(scan, dir, PageGetMaxOffsetNumber(page), seized))
+				found = _bt_readpage(scan, dir, PageGetMaxOffsetNumber(page), seized);
+
+				/*
+				 * A parallel worker walking the merge group doesn't own the
+				 * shared scan, so it can't schedule a new primitive scan.
+				 * Read the rest of the group instead.  The array keys advance
+				 * on the next page.
+				 */
+				if (so->needPrimScan && scan->parallel_scan != NULL &&
+					so->currPos.needMergeRecovery)
+				{
+					so->needPrimScan = false;
+					so->currPos.moreLeft = true;
+				}
+
+				if (found)
 					break;
 
 				blkno = so->currPos.prevPage;
