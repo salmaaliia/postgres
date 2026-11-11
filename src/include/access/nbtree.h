@@ -319,6 +319,14 @@ BTMergedAwayGetSafeXid(Page page)
 	return contents->safemergexid;
 }
 
+static inline IndexTuple
+BTMergedAwayGetBoundary(Page page)
+{
+	char	   *contents = PageGetContents(page);
+
+	return (IndexTuple) (contents + MAXALIGN(sizeof(BTMergedAwayPageData)));
+}
+
 /*
  * BTPageIsMergedMember -- true when a page is a valid member of the merge
  * group whose tombstone (MA page) is at ma_blkno.

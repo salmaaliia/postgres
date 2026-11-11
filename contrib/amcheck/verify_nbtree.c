@@ -124,6 +124,12 @@ typedef struct BtreeCheckState
 	bool		previncompletesplit;
 
 	/*
+	 * Tombstone of the merge group the leaf level walk is in, or
+	 * InvalidBlockNumber.  Only used in readonly mode.
+	 */
+	BlockNumber mergegroup;
+
+	/*
 	 * Mutable state, for optional heapallindexed verification:
 	 */
 
@@ -635,6 +641,7 @@ bt_check_level_from_leftmost(BtreeCheckState *state, BtreeLevel level)
 
 	state->prevrightlink = InvalidBlockNumber;
 	state->previncompletesplit = false;
+	state->mergegroup = InvalidBlockNumber;
 
 	do
 	{
@@ -647,6 +654,27 @@ bt_check_level_from_leftmost(BtreeCheckState *state, BtreeLevel level)
 		state->targetlsn = PageGetLSN(state->target);
 
 		opaque = BTPageGetOpaque(state->target);
+
+		/*
+		 * The merged pages of a group follow its tombstone, with no other
+		 * page between them.  This holds only while no VACUUM or merge runs.
+		 */
+		if (state->readonly && level.level == 0)
+		{
+			if (P_ISMERGEDAWAY(opaque))
+				state->mergegroup = current;
+			else if (P_ISMERGED(opaque))
+			{
+				if (BTMergedPageGetMABlkno(state->target) != state->mergegroup)
+					ereport(ERROR,
+							(errcode(ERRCODE_INDEX_CORRUPTED),
+							 errmsg("merged page %u is not in the merge group of block %u in index \"%s\"",
+									current, BTMergedPageGetMABlkno(state->target),
+									RelationGetRelationName(state->rel))));
+			}
+			else
+				state->mergegroup = InvalidBlockNumber;
+		}
 
 		if (P_IGNORE(opaque) || P_ISMERGEDAWAY(opaque))
 		{
@@ -670,7 +698,14 @@ bt_check_level_from_leftmost(BtreeCheckState *state, BtreeLevel level)
 											current, leftcurrent, opaque->btpo_prev)));
 
 			if (P_ISMERGEDAWAY(opaque))
+			{
+				/* A merge leaves sibling links alone, so check them as usual */
+				if (opaque->btpo_prev != leftcurrent && leftcurrent != P_NONE)
+					bt_recheck_sibling_links(state, opaque->btpo_prev,
+											 leftcurrent);
+
 				bt_check_ma_page(state);
+			}
 
 			if (P_RIGHTMOST(opaque))
 				ereport(ERROR,
@@ -1782,6 +1817,20 @@ bt_target_page_check(BtreeCheckState *state)
 					rightpage = palloc_btree_page(state,
 												  rightblock_number);
 					topaque = BTPageGetOpaque(rightpage);
+
+					/*
+					 * A tombstone stays until VACUUM cleans up its group, so
+					 * step over it to the page that holds the right key.
+					 */
+					while (P_ISMERGEDAWAY(topaque) && !P_RIGHTMOST(topaque))
+					{
+						CHECK_FOR_INTERRUPTS();
+						rightblock_number = topaque->btpo_next;
+						pfree(rightpage);
+						rightpage = palloc_btree_page(state,
+													  rightblock_number);
+						topaque = BTPageGetOpaque(rightpage);
+					}
 
 					if (P_IGNORE(topaque) || P_ISMERGEDAWAY(topaque))
 					{
@@ -3621,6 +3670,10 @@ bt_check_ma_page(BtreeCheckState *state)
 	Page		page = state->target;
 	BlockNumber block = state->targetblock;
 	BTPageOpaque opaque = BTPageGetOpaque(page);
+	BTMergedAwayPageData *contents;
+	IndexTuple	boundary;
+	Size		lower;
+	int			nkeyatts = IndexRelationGetNumberOfKeyAttributes(state->rel);
 
 
 	if (!P_ISLEAF(opaque))
@@ -3654,12 +3707,38 @@ bt_check_ma_page(BtreeCheckState *state)
 				(errcode(ERRCODE_INDEX_CORRUPTED),
 				 errmsg("merged-away block %u has invalid safemergexid in index \"%s\"",
 						block, RelationGetRelationName(state->rel))));
+
+	contents = (BTMergedAwayPageData *) PageGetContents(page);
+	boundary = BTMergedAwayGetBoundary(page);
+	lower = MAXALIGN(SizeOfPageHeaderData) +
+		MAXALIGN(sizeof(BTMergedAwayPageData)) +
+		MAXALIGN(contents->boundary_size);
+
+	if (((PageHeader) page)->pd_lower != lower)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("merged-away block %u has invalid pd_lower in index \"%s\"",
+						block, RelationGetRelationName(state->rel))));
+
+	if (IndexTupleSize(boundary) != contents->boundary_size)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("merged-away block %u has boundary key size that does not match boundary_size in index \"%s\"",
+						block, RelationGetRelationName(state->rel))));
+
+	if (!BTreeTupleIsPivot(boundary) ||
+		BTreeTupleGetNAtts(boundary, state->rel) != nkeyatts ||
+		BTreeTupleGetHeapTID(boundary) == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("merged-away block %u has invalid boundary key in index \"%s\"",
+						block, RelationGetRelationName(state->rel))));
+
+
 }
 
 /*
- * Check a merged (BTP_MERGED) page: it must point to a valid tombstone.  In
- * readonly mode, also check that the tombstone is one, and that a merged right
- * sibling points to the same tombstone.
+ * Check a merged (BTP_MERGED) page: it must point to a valid tombstone.
  */
 static void
 bt_check_m_page(BtreeCheckState *state)
@@ -3697,40 +3776,32 @@ bt_check_m_page(BtreeCheckState *state)
 	ma_page = palloc_btree_page(state, ma_blkno);
 	ma_opaque = BTPageGetOpaque(ma_page);
 
-	if (state->readonly && !P_ISMERGEDAWAY(ma_opaque))
+	if (P_ISMERGEDAWAY(ma_opaque))
 	{
 		pfree(ma_page);
-		ereport(ERROR,
-				(errcode(ERRCODE_INDEX_CORRUPTED),
-				 errmsg("merged page %u points to MA block %u which is not a merged-away tombstone in index \"%s\"",
-						block, ma_blkno, RelationGetRelationName(state->rel))));
+		return;
 	}
-
 	pfree(ma_page);
 
 	/*
-	 * Verify adjacent merge group consistency: In readonly mode (where no
-	 * concurrent VACUUM/merge can occur), if the right sibling is also an M
-	 * page, it must belong to the same merge group (i.e. name the exact same
-	 * MA block number).
+	 * Without readonly, VACUUM may have cleared this page's flag and removed
+	 * the tombstone after we read the page.  VACUUM clears the merged pages
+	 * of a group before its tombstone, so if this page has not changed since,
+	 * the tombstone was still one when we read it.
 	 */
-	if (state->readonly && opaque->btpo_next != P_NONE)
+	if (!state->readonly)
 	{
-		Page		next_page = palloc_btree_page(state, opaque->btpo_next);
-		BTPageOpaque next_opaque = BTPageGetOpaque(next_page);
+		Page		recheck = palloc_btree_page(state, block);
+		XLogRecPtr	recheck_lsn = PageGetLSN(recheck);
 
-		if (P_ISMERGED(next_opaque) &&
-			BTMergedPageGetMABlkno(next_page) != ma_blkno)
-		{
-			BlockNumber next_ma = BTMergedPageGetMABlkno(next_page);
+		pfree(recheck);
 
-			pfree(next_page);
-			ereport(ERROR,
-					(errcode(ERRCODE_INDEX_CORRUPTED),
-					 errmsg("adjacent merged pages %u and %u have inconsistent MA block numbers (%u vs %u) in index \"%s\"",
-							block, opaque->btpo_next, ma_blkno, next_ma,
-							RelationGetRelationName(state->rel))));
-		}
-		pfree(next_page);
+		if (recheck_lsn != state->targetlsn)
+			return;
 	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INDEX_CORRUPTED),
+			 errmsg("merged page %u points to MA block %u which is not a merged-away tombstone in index \"%s\"",
+					block, ma_blkno, RelationGetRelationName(state->rel))));
 }
