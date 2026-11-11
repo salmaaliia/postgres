@@ -2033,7 +2033,10 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 			else
 				blkno = opaque->btpo_prev;
 
-			/* A parallel backward scan walking a merge group doesn't hold the shared scan */
+			/*
+			 * A parallel backward scan walking a merge group doesn't hold the
+			 * shared scan
+			 */
 			if (scan->parallel_scan != NULL &&
 				!(ScanDirectionIsBackward(dir) && so->currPos.needMergeRecovery))
 				_bt_parallel_release(scan, blkno, lastcurrblkno);
@@ -2088,9 +2091,9 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 					so->currPos.mergedAwayBlkno = InvalidBlockNumber;
 
 					/*
- 					 * A parallel scan released the shared scan when it entered
- 					 * the group, so don't release it again.
- 					 */
+					 * A parallel scan released the shared scan when it
+					 * entered the group, so don't release it again.
+					 */
 					if (!wasRecovering && scan->parallel_scan != NULL)
 						_bt_parallel_release(scan, blkno, lastcurrblkno);
 				}
@@ -2104,10 +2107,10 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 					so->currPos.mergedAwayBlkno = blkno;
 
 					/*
- 					 * Release the shared scan, with the tombstone's left sibling
- 					 * as the next page, so other processes can go on while this
- 					 * one walks the group on its own.
- 					 */
+					 * Release the shared scan, with the tombstone's left
+					 * sibling as the next page, so other processes can go on
+					 * while this one walks the group on its own.
+					 */
 					if (scan->parallel_scan != NULL)
 						_bt_parallel_release(scan, opaque->btpo_prev, blkno);
 
@@ -2181,10 +2184,10 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 				so->currPos.mergedAwayBlkno = BTMergedPageGetMABlkno(page);
 
 				/*
- 				 * Don't set the shared note during the walk.  Other processes
- 				 * are already left of this group and may need the note for
- 				 * another group.
- 				 */
+				 * Don't set the shared note during the walk.  Other processes
+				 * are already left of this group and may need the note for
+				 * another group.
+				 */
 				if (!so->currPos.needMergeRecovery)
 				{
 					so->currPos.skipMergeRecovery = true;
@@ -2255,7 +2258,11 @@ _bt_load_boundary_from_ma(IndexScanDesc scan, Buffer mabuf)
 	BTMergedAwayPageData *contents;
 	IndexTuple	itup;
 
-	Assert(P_ISMERGEDAWAY(maopaque));
+	if (!P_ISMERGEDAWAY(maopaque))
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg_internal("merged page points to block %u, which is not a merged-away page, in index \"%s\"",
+								 BufferGetBlockNumber(mabuf), RelationGetRelationName(scan->indexRelation))));
 
 	contents = (BTMergedAwayPageData *) PageGetContents(mapage);
 	itup = (IndexTuple) (((char *) contents) + MAXALIGN(sizeof(BTMergedAwayPageData)));
