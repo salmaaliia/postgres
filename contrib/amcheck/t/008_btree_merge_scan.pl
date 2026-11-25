@@ -154,6 +154,36 @@ sub amcheck_ok
 	is($ret, 0, "$name: amcheck passes") or diag($err);
 }
 
+# Number of tombstones (BTP_MERGED_AWAY pages) in an index, merge_test_idx
+# unless another is given.
+sub tombstone_count
+{
+	my ($index) = @_;
+	$index //= 'merge_test_idx';
+
+	return $node->safe_psql('postgres', qq{
+		SELECT count(*) FROM bt_multi_page_stats('$index', 1, -1)
+		WHERE btpo_flags & 1024 <> 0;
+	});
+}
+
+# The metapage's count of tombstones (btm_num_merged_away), on $node unless
+# another node is given.  bt_metap() does not show it, so read it from the
+# raw page: it starts 44 bytes into BTMetaPageData, which follows the 24 byte
+# page header.
+sub merged_away_count
+{
+	my ($index, $target) = @_;
+	$index //= 'merge_test_idx';
+	$target //= $node;
+
+	my $hex = $target->safe_psql('postgres', qq{
+		SELECT encode(substring(get_raw_page('$index', 0)
+								from 69 for 4), 'hex');
+	});
+	return unpack('L', pack('H*', $hex));
+}
+
 # Compare index scans in both directions against the heap.
 sub index_matches_heap
 {
@@ -354,12 +384,19 @@ for my $layout (qw(sparse_10k holes_5k dups))
 	amcheck_ok("$layout after merge");
 	index_matches_heap("$layout after merge", 'id >= 0');
 
-	# merged-away tombstones must be reclaimable
-	$node->safe_psql('postgres', q{
-		INSERT INTO merge_test (id) VALUES (-1);
-		DELETE FROM merge_test WHERE id = -1;
-		VACUUM merge_test;
-	});
+	is(tombstone_count(), $merges, "$layout: one tombstone per merge");
+	is(merged_away_count(), $merges,
+		"$layout: metapage counts the tombstones");
+
+	# Plain VACUUM must reclaim the tombstones although no heap tuple is
+	# dead.  Such a VACUUM skips btbulkdelete(), so only the metapage count
+	# can make it scan the index.  A tombstone is reclaimable only after a
+	# transaction newer than the merge exists, so use an XID first.
+	$node->safe_psql('postgres', 'VACUUM merge_test');
+	$node->safe_psql('postgres', 'SELECT pg_current_xact_id()');
+	$node->safe_psql('postgres', 'VACUUM merge_test');
+	is(tombstone_count(), 0, "$layout: VACUUM reclaims the tombstones");
+	is(merged_away_count(), 0, "$layout: metapage count is back to zero");
 	amcheck_ok("$layout after VACUUM");
 	index_matches_heap("$layout after VACUUM", 'id >= 0');
 }
@@ -1461,6 +1498,63 @@ my $ios_cursor = q{
 	$snap->quit;
 }
 
+# 9e: VACUUM has passed the merged pages and waits for the cleanup lock on
+# the last page when a merge makes tombstones behind it.  Its scan cannot have
+# counted them, so it must leave the metapage count alone.  Later VACUUMs must
+# still find and reclaim the tombstones although no heap tuple is dead.
+{
+	my $name = 'merge behind a waiting VACUUM';
+	$node->safe_psql('postgres',
+		$vac_setup . 'DELETE FROM merge_vac WHERE id = 15000;');
+
+	# An index-only scan keeps its pin on the last leaf page, so VACUUM
+	# stops there.
+	my $cur = $node->background_psql('postgres');
+	is( $cur->query_safe(q{
+			SET enable_seqscan = off; SET enable_bitmapscan = off;
+			BEGIN ISOLATION LEVEL REPEATABLE READ;
+			DECLARE c CURSOR FOR SELECT id FROM merge_vac ORDER BY id DESC;
+			FETCH 1 FROM c;
+		}),
+		'20000',
+		"$name: cursor starts on the last page");
+	my $vac = $node->background_psql('postgres');
+	my $vacpid = $vac->query_safe('SELECT pg_backend_pid()');
+	$vac->query_until(qr/vacuum_started/,
+		"\\echo vacuum_started\nVACUUM (INDEX_CLEANUP ON) merge_vac;\n");
+	$node->poll_query_until('postgres',
+		"SELECT wait_event = 'BufferCleanup' FROM pg_stat_activity WHERE pid = $vacpid")
+	  or die "VACUUM did not wait for a cleanup lock";
+
+	my $merges = $node->safe_psql('postgres',
+		"SELECT bt_merge('merge_vac_idx', 10, 90, 100)");
+	cmp_ok($merges, '>', 0, "$name: merge happened");
+	is(merged_away_count('merge_vac_idx'), $merges,
+		"$name: metapage counts the tombstones");
+
+	$cur->query_safe('COMMIT');
+	$cur->quit;
+	my (undef, $ret) = $vac->query('SELECT 1');
+	is($ret, 0, "$name: VACUUM finished without error");
+	$vac->quit;
+
+	is(tombstone_count('merge_vac_idx'), $merges,
+		"$name: VACUUM did not see the tombstones");
+	is(merged_away_count('merge_vac_idx'), $merges,
+		"$name: VACUUM kept the count");
+
+	# No heap tuple is dead now, so only the count can make VACUUM scan.
+	$node->safe_psql('postgres', 'VACUUM merge_vac');
+	$node->safe_psql('postgres', 'SELECT pg_current_xact_id()');
+	$node->safe_psql('postgres', 'VACUUM merge_vac');
+	is(tombstone_count('merge_vac_idx'), 0,
+		"$name: later VACUUM reclaims the tombstones");
+	is(merged_away_count('merge_vac_idx'), 0,
+		"$name: metapage count is back to zero");
+	index_ok($node, 'merge_vac_idx', $name);
+	table_matches_heap($node, 'merge_vac', 'id', $name);
+}
+
 # ==============================================================================
 # SECTION 10: crash between the two steps of merge group cleanup
 # ==============================================================================
@@ -1595,6 +1689,11 @@ is( $node->safe_psql('postgres', q{
 	'standby: VACUUM deleted a merged page');
 is($standby->safe_psql('postgres', $pages_sql),
 	$primary_pages, 'standby: merged and deleted pages match the primary');
+cmp_ok(merged_away_count('merge_redo_idx'), '>', 0,
+	'standby: the primary still counts tombstones');
+is(merged_away_count('merge_redo_idx', $standby),
+	merged_away_count('merge_redo_idx'),
+	'standby: tombstone count matches the primary');
 index_ok($standby, 'merge_redo_idx', 'standby');
 table_matches_heap($standby, 'merge_redo', 'id', 'standby');
 

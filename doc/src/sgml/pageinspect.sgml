@@ -611,7 +611,12 @@ test=# SELECT page_role, blkno, btpo_prev, btpo_next, btpo_flags, free_size, num
       of the left page are moved into its right sibling, and the left page
       is left as a tombstone, which <function>bt_page_stats</function>
       reports with type <literal>m</literal>.  A later
-      <command>VACUUM</command> removes it.  For example:
+      <command>VACUUM</command> removes it, even when no heap tuple has
+      been deleted: the index keeps a count of its tombstones in the
+      metapage, and a <command>VACUUM</command> that finds the count above
+      zero scans the index.  A tombstone can be removed only after every
+      snapshot taken before the merge is gone, so a <command>VACUUM</command>
+      run right after the merge may leave it in place.  For example:
 <screen>
 test=# SELECT bt_merge('t_idx', 10.0, 90.0, 100);
  bt_merge
