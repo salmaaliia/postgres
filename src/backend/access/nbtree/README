@@ -686,9 +686,24 @@ VACUUM finds them.  Had VACUUM cleared from the left, the page next to the
 tombstone would be cleared first, and the next VACUUM would finish the
 tombstone while merged pages further right still point to it.
 
-VACUUM only does this when it scans the index, which it does when there
-are dead tuples to remove.  Tombstones can therefore stay in the index for
-a while.
+VACUUM only does this when it scans the index.  It does so when there are
+dead tuples to remove, and also when btm_num_merged_away, in the metapage,
+is above zero.  bt_merge adds the number of merges it did to that count,
+and VACUUM subtracts one each time it turns a tombstone into a half-dead
+page, both under a write lock on the metapage.  _bt_vacuum_needs_cleanup()
+asks for a scan while the count is above zero.  Without it, a VACUUM that
+finds no dead tuples would never scan the index, and the tombstones would
+stay.
+
+The count is separate from num_delpages on purpose.  VACUUM writes
+num_delpages as a total when its scan ends, so it would overwrite a merge
+that happened while the scan ran.  The tombstone count is only ever
+changed by adding or subtracting, so no update is lost.
+
+Tombstones can still stay in the index for a while.  VACUUM can only
+remove one once safemergexid is old enough, and nothing starts a VACUUM by
+itself.  A bt_merge call that fails part way leaves its merges uncounted;
+those tombstones wait for a VACUUM that scans the index for another reason.
 
 A merge can also run while VACUUM scans the index, and move tuples from a
 page VACUUM has not reached into a page it already passed.  This is the

@@ -65,6 +65,7 @@ typedef struct xl_btree_metadata
 	uint32		fastlevel;
 	uint32		last_cleanup_num_delpages;
 	bool		allequalimage;
+	uint32		num_merged_away;
 } xl_btree_metadata;
 
 /*

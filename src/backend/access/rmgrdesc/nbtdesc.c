@@ -128,8 +128,8 @@ btree_desc(StringInfo buf, XLogReaderState *record)
 
 				xlrec = (xl_btree_metadata *) XLogRecGetBlockData(record, 0,
 																  NULL);
-				appendStringInfo(buf, "last_cleanup_num_delpages: %u",
-								 xlrec->last_cleanup_num_delpages);
+				appendStringInfo(buf, "last_cleanup_num_delpages: %u, num_merged_away: %u",
+								 xlrec->last_cleanup_num_delpages, xlrec->num_merged_away);
 				break;
 			}
 

@@ -1372,6 +1372,7 @@ _bt_insertonpg(Relation rel,
 					xlmeta.fastlevel = metad->btm_fastlevel;
 					xlmeta.last_cleanup_num_delpages = metad->btm_last_cleanup_num_delpages;
 					xlmeta.allequalimage = metad->btm_allequalimage;
+					xlmeta.num_merged_away = metad->btm_num_merged_away;
 
 					XLogRegisterBuffer(2, metabuf,
 									   REGBUF_WILL_INIT | REGBUF_STANDARD);
@@ -2652,6 +2653,7 @@ _bt_newlevel(Relation rel, Relation heaprel, Buffer lbuf, Buffer rbuf)
 		md.fastlevel = metad->btm_level;
 		md.last_cleanup_num_delpages = metad->btm_last_cleanup_num_delpages;
 		md.allequalimage = metad->btm_allequalimage;
+		md.num_merged_away = metad->btm_num_merged_away;
 
 		XLogRegisterBufData(2, &md, sizeof(xl_btree_metadata));
 

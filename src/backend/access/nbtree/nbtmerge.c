@@ -59,6 +59,7 @@ _bt_merge_index(Relation rel, float8 min_pct, float8 dest_pct, int32 num_pages)
 {
 	bool		heapkeyspace;
 	bool		allequalimage;
+	int32		nmerged;
 
 	_bt_metaversion(rel, &heapkeyspace, &allequalimage);
 	if (!heapkeyspace)
@@ -68,7 +69,12 @@ _bt_merge_index(Relation rel, float8 min_pct, float8 dest_pct, int32 num_pages)
 						RelationGetRelationName(rel)),
 				 errhint("Use REINDEX to upgrade the index first.")));
 
-	return _bt_mergescan(rel, min_pct, dest_pct, num_pages);
+	nmerged = _bt_mergescan(rel, min_pct, dest_pct, num_pages);
+
+	if (nmerged > 0)
+		_bt_add_cleanup_mrgpages(rel, nmerged);
+
+	return nmerged;
 }
 
 

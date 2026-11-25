@@ -81,6 +81,7 @@ _bt_initmetapage(Page page, BlockNumber rootbknum, uint32 level,
 	metad->btm_fastroot = rootbknum;
 	metad->btm_fastlevel = level;
 	metad->btm_last_cleanup_num_delpages = 0;
+	metad->btm_num_merged_away = 0;
 	metad->btm_last_cleanup_num_heap_tuples = -1.0;
 	metad->btm_allequalimage = allequalimage;
 
@@ -122,6 +123,7 @@ _bt_upgrademetapage(Page page)
 	metad->btm_version = BTREE_NOVAC_VERSION;
 	metad->btm_last_cleanup_num_delpages = 0;
 	metad->btm_last_cleanup_num_heap_tuples = -1.0;
+	metad->btm_num_merged_away = 0;
 	/* Only a REINDEX can set this field */
 	Assert(!metad->btm_allequalimage);
 	metad->btm_allequalimage = false;
@@ -184,6 +186,7 @@ _bt_vacuum_needs_cleanup(Relation rel)
 	BTMetaPageData *metad;
 	uint32		btm_version;
 	BlockNumber prev_num_delpages;
+	BlockNumber prev_num_mrgpages;
 
 	/*
 	 * Copy details from metapage to local variables quickly.
@@ -206,7 +209,11 @@ _bt_vacuum_needs_cleanup(Relation rel)
 	}
 
 	prev_num_delpages = metad->btm_last_cleanup_num_delpages;
+	prev_num_mrgpages = metad->btm_num_merged_away;
 	_bt_relbuf(rel, metabuf);
+
+	if (prev_num_mrgpages > 0)
+		return true;
 
 	/*
 	 * Trigger cleanup in rare cases where prev_num_delpages exceeds 5% of the
@@ -299,6 +306,90 @@ _bt_set_cleanup_info(Relation rel, BlockNumber num_delpages)
 		md.fastlevel = metad->btm_fastlevel;
 		md.last_cleanup_num_delpages = num_delpages;
 		md.allequalimage = metad->btm_allequalimage;
+		md.num_merged_away = metad->btm_num_merged_away;
+
+		XLogRegisterBufData(0, &md, sizeof(xl_btree_metadata));
+
+		recptr = XLogInsert(RM_BTREE_ID, XLOG_BTREE_META_CLEANUP);
+	}
+	else
+		recptr = XLogGetFakeLSN(rel);
+
+	PageSetLSN(metapg, recptr);
+
+	END_CRIT_SECTION();
+
+	_bt_relbuf(rel, metabuf);
+}
+
+/*
+ * _bt_add_cleanup_mrgpages() -- Adjust the metapage's count of merged-away
+ * pages.
+ *
+ * delta is positive when bt_merge() creates tombstones and negative when
+ * VACUUM stops treating a tombstone as one.  The count is only a hint for
+ * _bt_vacuum_needs_cleanup(), so it is clamped to the range of the field
+ * instead of raising an error.
+ */
+void
+_bt_add_cleanup_mrgpages(Relation rel, int32 delta)
+{
+	Buffer		metabuf;
+	Page		metapg;
+	BTMetaPageData *metad;
+	XLogRecPtr	recptr;
+	uint32		oldval;
+	int64		newval;
+
+	if (delta == 0)
+		return;
+
+	/*
+	 * Take the write lock at once.  Reading under a read lock and upgrading
+	 * it would leave a gap in which another backend could change the count.
+	 */
+	metabuf = _bt_getbuf(rel, BTREE_METAPAGE, BT_WRITE);
+	metapg = BufferGetPage(metabuf);
+	metad = BTPageGetMeta(metapg);
+	Assert(metad->btm_version >= BTREE_NOVAC_VERSION);
+
+	oldval = metad->btm_num_merged_away;
+	newval = (int64) oldval + delta;
+	newval = Max(newval, 0);
+	newval = Min(newval, (int64) PG_UINT32_MAX);
+
+	if (newval == oldval)
+	{
+		_bt_relbuf(rel, metabuf);
+		return;
+	}
+
+	START_CRIT_SECTION();
+
+	/* upgrade meta-page if needed */
+	if (metad->btm_version < BTREE_NOVAC_VERSION)
+		_bt_upgrademetapage(metapg);
+
+	metad->btm_num_merged_away = (uint32) newval;
+	MarkBufferDirty(metabuf);
+
+	/* write wal record if needed */
+	if (RelationNeedsWAL(rel))
+	{
+		xl_btree_metadata md;
+
+		XLogBeginInsert();
+		XLogRegisterBuffer(0, metabuf, REGBUF_WILL_INIT | REGBUF_STANDARD);
+
+		Assert(metad->btm_version >= BTREE_NOVAC_VERSION);
+		md.version = metad->btm_version;
+		md.root = metad->btm_root;
+		md.level = metad->btm_level;
+		md.fastroot = metad->btm_fastroot;
+		md.fastlevel = metad->btm_fastlevel;
+		md.last_cleanup_num_delpages = metad->btm_last_cleanup_num_delpages;
+		md.allequalimage = metad->btm_allequalimage;
+		md.num_merged_away = metad->btm_num_merged_away;
 
 		XLogRegisterBufData(0, &md, sizeof(xl_btree_metadata));
 
@@ -490,6 +581,7 @@ _bt_getroot(Relation rel, Relation heaprel, int access)
 			md.fastlevel = 0;
 			md.last_cleanup_num_delpages = 0;
 			md.allequalimage = metad->btm_allequalimage;
+			md.num_merged_away = metad->btm_num_merged_away;
 
 			XLogRegisterBufData(2, &md, sizeof(xl_btree_metadata));
 
@@ -2741,6 +2833,7 @@ _bt_unlink_halfdead_page(Relation rel, Buffer leafbuf, BlockNumber scanblkno,
 			xlmeta.fastlevel = metad->btm_fastlevel;
 			xlmeta.last_cleanup_num_delpages = metad->btm_last_cleanup_num_delpages;
 			xlmeta.allequalimage = metad->btm_allequalimage;
+			xlmeta.num_merged_away = metad->btm_num_merged_away;
 
 			XLogRegisterBufData(4, &xlmeta, sizeof(xl_btree_metadata));
 			xlinfo = XLOG_BTREE_UNLINK_PAGE_META;

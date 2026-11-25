@@ -1887,6 +1887,9 @@ backtrack:
 
 			END_CRIT_SECTION();
 
+			/* The tombstone is half-dead now, so it no longer counts */
+			_bt_add_cleanup_mrgpages(rel, -1);
+
 			attempt_pagedel = true;
 		}
 	}

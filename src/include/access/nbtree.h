@@ -120,6 +120,8 @@ typedef struct BTMetaPageData
 	float8		btm_last_cleanup_num_heap_tuples;
 
 	bool		btm_allequalimage;	/* are all columns "equalimage"? */
+
+	uint32		btm_num_merged_away;	/* tombstone pages not yet reclaimed */
 } BTMetaPageData;
 
 #define BTPageGetMeta(p) \
@@ -1379,6 +1381,7 @@ extern void _bt_initmetapage(Page page, BlockNumber rootbknum, uint32 level,
 							 bool allequalimage);
 extern bool _bt_vacuum_needs_cleanup(Relation rel);
 extern void _bt_set_cleanup_info(Relation rel, BlockNumber num_delpages);
+extern void _bt_add_cleanup_mrgpages(Relation rel, int32 delta);
 extern void _bt_upgrademetapage(Page page);
 extern Buffer _bt_getroot(Relation rel, Relation heaprel, int access);
 extern Buffer _bt_gettrueroot(Relation rel);
